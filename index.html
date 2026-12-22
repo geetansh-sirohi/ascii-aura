@@ -126,7 +126,6 @@
         phaseStart: performance.now(),
         waveDir: 1,
         instanceCount: 0,
-        heartCount: 0,
         hoverDirty: true
       };
 
@@ -346,89 +345,12 @@
 
       const charProg = createProgram(charVsSrc, charFsSrc);
 
-      // 2b. Background Blurred-to-Clear Outer ASCII Heart shader (1 GPU instanced draw call)
-      const heartProg = createProgram(
-        `#version 300 es
-        precision highp float;
-        layout(location = 0) in vec2 aQuad;
-        layout(location = 1) in vec2 aPos;
-        layout(location = 2) in vec4 aMeta; // x=charIdx, y=blurLod, z=quadPx, w=phase
-        layout(location = 3) in vec4 aCol;  // rgba
-
-        uniform vec2 uView;
-        uniform float uAtlasCols;
-        uniform float uPulseTime;
-
-        out vec2 vAtlasUv;
-        out vec4 vCellBounds;
-        out vec4 vColor;
-        out float vBlurLod;
-
-        void main() {
-          float blurExpand = 1.0 + aMeta.y * 0.26;
-          vec2 finalPx = aPos + aQuad * (aMeta.z * blurExpand);
-          vec2 ndc = (finalPx / uView) * 2.0 - 1.0;
-          ndc.y = -ndc.y;
-          gl_Position = vec4(ndc, 0.0, 1.0);
-
-          float cellSpan = 1.0 / uAtlasCols;
-          float gx = mod(aMeta.x, uAtlasCols);
-          float gy = floor(aMeta.x / uAtlasCols);
-          vec2 cellMin = vec2(gx * cellSpan, gy * cellSpan);
-          vec2 cellMax = cellMin + vec2(cellSpan);
-
-          vAtlasUv = mix(cellMin, cellMax, aQuad + 0.5);
-          vCellBounds = vec4(cellMin + 0.003, cellMax - 0.003);
-          float pulse = 0.88 + 0.12 * sin(uPulseTime * 1.35 - aMeta.w * 2.0);
-          vColor = vec4(aCol.rgb, aCol.a * pulse);
-          vBlurLod = aMeta.y;
-        }`,
-        `#version 300 es
-        precision highp float;
-        in vec2 vAtlasUv;
-        in vec4 vCellBounds;
-        in vec4 vColor;
-        in float vBlurLod;
-
-        uniform sampler2D uAtlas;
-        out vec4 fragColor;
-
-        void main() {
-          vec2 clampedUv = clamp(vAtlasUv, vCellBounds.xy, vCellBounds.zw);
-          float a = textureLod(uAtlas, clampedUv, vBlurLod).a;
-          if (vBlurLod > 1.2) {
-            // Soft outer halo tap for genuinely smooth optical blur near portrait
-            float o = 0.006 * vBlurLod;
-            a = a * 0.5 + 0.125 * (
-              textureLod(uAtlas, clamp(vAtlasUv + vec2(o, 0.0), vCellBounds.xy, vCellBounds.zw), vBlurLod).a +
-              textureLod(uAtlas, clamp(vAtlasUv - vec2(o, 0.0), vCellBounds.xy, vCellBounds.zw), vBlurLod).a +
-              textureLod(uAtlas, clamp(vAtlasUv + vec2(0.0, o), vCellBounds.xy, vCellBounds.zw), vBlurLod).a +
-              textureLod(uAtlas, clamp(vAtlasUv - vec2(0.0, o), vCellBounds.xy, vCellBounds.zw), vBlurLod).a
-            );
-          }
-          if (a <= 0.01) discard;
-          fragColor = vec4(vColor.rgb, vColor.a * a);
-        }`
-      );
-
       // Static background quad VAO
       const bgVao = gl.createVertexArray();
       gl.bindVertexArray(bgVao);
       const bgQuadBuf = gl.createBuffer();
       gl.bindBuffer(gl.ARRAY_BUFFER, bgQuadBuf);
       gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-      gl.enableVertexAttribArray(0);
-      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-
-      // Background ASCII Heart VAO
-      const heartVao = gl.createVertexArray();
-      gl.bindVertexArray(heartVao);
-      const hQuadBuf = gl.createBuffer();
-      gl.bindBuffer(gl.ARRAY_BUFFER, hQuadBuf);
-      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
-        -0.5, -0.5,  0.5, -0.5, -0.5,  0.5,
-         0.5, -0.5,  0.5,  0.5, -0.5,  0.5
-      ]), gl.STATIC_DRAW);
       gl.enableVertexAttribArray(0);
       gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
 
@@ -440,10 +362,6 @@
         gl.vertexAttribDivisor(loc, 1);
         return { buf, usage };
       }
-
-      const bufHeartPos = makeInstBuf(1, 2, gl.STATIC_DRAW);
-      const bufHeartMeta = makeInstBuf(2, 4, gl.STATIC_DRAW);
-      const bufHeartCol = makeInstBuf(3, 4, gl.STATIC_DRAW);
 
       // Instanced ASCII VAO
       const charVao = gl.createVertexArray();
@@ -898,88 +816,6 @@
         state.phaseStart = performance.now();
       }
 
-      function buildBgHeart() {
-        const vw = state.vw;
-        const vh = state.vh;
-        const isMob = vw < 640;
-        const stepX = isMob ? 6.6 : 9.0;
-        const stepY = stepX * 1.24;
-        const cx = vw * 0.50;
-        const cy = vh * (isMob ? 0.54 : 0.56);
-
-        // Wide natural heart shape extending far past the portrait toward screen borders & corners
-        const hrx = isMob ? vw * 0.86 : vw * 0.50;
-        const hry = hrx * (isMob ? 0.92 : 0.82);
-
-        // Generous black keep-out halo so ASCII heart stays far away from portrait & never touches face/clothes
-        const innerRx = isMob ? vw * 0.48 : vw * 0.36;
-        const innerRy = isMob ? vh * 0.28 : vh * 0.48;
-
-        const smoothstep = (e0, e1, v) => {
-          const t = Math.max(0, Math.min(1, (v - e0) / (e1 - e0)));
-          return t * t * (3 - 2 * t);
-        };
-
-        const heartChars = ["@", "#", "%", "&", "*", "+", "=", "~", ":", ";", "¤", "※"];
-        const pos = [];
-        const meta = [];
-        const col = [];
-
-        const cols = Math.floor(vw / stepX);
-        const rows = Math.floor(vh / stepY);
-        const quadPx = stepX * 1.62;
-
-        for (let gy = 0; gy < rows; gy++) {
-          const py = (gy + 0.5) * stepY;
-          for (let gx = 0; gx < cols; gx++) {
-            const px = (gx + 0.5) * stepX;
-
-            const hx = (px - cx) / hrx;
-            const hy = -(py - cy) / hry + 0.06;
-            const a = hx * hx + hy * hy - 1.0;
-            const f = a * a * a - hx * hx * (hy * hy * hy);
-            if (f > 0.02) continue;
-
-            const rImg = Math.hypot((px - cx) / innerRx, (py - cy) / innerRy);
-            // Far beyond the portrait: 0 inside keep-out halo (< 0.96), blurry fade-in 0.96..1.38, sharp outer heart
-            const distFromPhoto = smoothstep(0.96, 1.38, rImg);
-            if (distFromPhoto <= 0.015) continue;
-
-            const heartOuter = smoothstep(0.02, -0.05, f);
-            const shellBias = 0.30 + 0.70 * smoothstep(-0.70, -0.03, f);
-
-            // Subtle dim right under bright gothic corner sigils so neither clashes
-            const trDist = Math.hypot((vw - px) / (vw * 0.20), py / (vh * 0.20));
-            const blDist = Math.hypot(px / (vw * 0.20), (vh - py) / (vh * 0.20));
-            const cornerMask = Math.min(smoothstep(0.35, 0.95, trDist), smoothstep(0.35, 0.95, blDist));
-
-            const alpha = distFromPhoto * heartOuter * shellBias * cornerMask * 0.46;
-            if (alpha <= 0.015) continue;
-
-            // Optical blur closer to portrait -> sharp & visible further out toward edges/corners
-            const clarity = smoothstep(0.98, 1.48, rImg);
-            const blurLod = (1.0 - clarity) * 2.8 + 0.22;
-
-            const h = (Math.imul(gx ^ 0x9e3779b1, 2246822519) ^ Math.imul(gy ^ 0x85ebca77, 3266489917)) >>> 0;
-            const ch = heartChars[h % heartChars.length];
-            const chIdx = CHAR_MAP.get(ch) ?? 0;
-
-            const cr = (212 + 38 * shellBias) / 255;
-            const cg = (82 + 46 * shellBias) / 255;
-            const cb = (126 + 44 * shellBias) / 255;
-
-            pos.push(px, py);
-            meta.push(chIdx, blurLod, quadPx, rImg);
-            col.push(cr, cg, cb, alpha);
-          }
-        }
-
-        state.heartCount = pos.length / 2;
-        uploadVbo(bufHeartPos, new Float32Array(pos));
-        uploadVbo(bufHeartMeta, new Float32Array(meta));
-        uploadVbo(bufHeartCol, new Float32Array(col));
-      }
-
       function resize() {
         state.dpr = Math.min(window.devicePixelRatio || 1, 2);
         state.vw = window.innerWidth;
@@ -992,7 +828,6 @@
 
         if (state.loadedCutouts.length === 3) {
           uploadStaticBackground();
-          buildBgHeart();
           startWaveMorphTo(state.photoIdx, true);
         }
       }
@@ -1078,12 +913,6 @@
         uView: gl.getUniformLocation(bgProg, "uView"),
         uAuraColor: gl.getUniformLocation(bgProg, "uAuraColor")
       };
-      const heartU = {
-        uAtlas: gl.getUniformLocation(heartProg, "uAtlas"),
-        uView: gl.getUniformLocation(heartProg, "uView"),
-        uAtlasCols: gl.getUniformLocation(heartProg, "uAtlasCols"),
-        uPulseTime: gl.getUniformLocation(heartProg, "uPulseTime")
-      };
       const charU = {
         uAtlas: gl.getUniformLocation(charProg, "uAtlas"),
         uView: gl.getUniformLocation(charProg, "uView"),
@@ -1132,21 +961,6 @@
         gl.uniform2f(bgU.uView, state.vw, state.vh);
         gl.uniform3f(bgU.uAuraColor, auraR, auraG, auraB);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-
-        // Pass 0.5: Blurred-to-clear outer ASCII Heart behind portrait
-        if (state.heartCount > 0) {
-          gl.enable(gl.BLEND);
-          gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-          gl.useProgram(heartProg);
-          gl.bindVertexArray(heartVao);
-          gl.activeTexture(gl.TEXTURE0);
-          gl.bindTexture(gl.TEXTURE_2D, atlasTex);
-          gl.uniform1i(heartU.uAtlas, 0);
-          gl.uniform2f(heartU.uView, state.vw, state.vh);
-          gl.uniform1f(heartU.uAtlasCols, ATLAS_COLS);
-          gl.uniform1f(heartU.uPulseTime, now * 0.001);
-          gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, state.heartCount);
-        }
 
         // Shared char shader setup
         gl.enable(gl.BLEND);
