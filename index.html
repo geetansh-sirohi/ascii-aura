@@ -495,13 +495,13 @@
         const drawX = (vw - drawW) * 0.5;
         const drawY = (vh - drawH) * (isMobile ? 0.49 : 0.48);
 
-        const targetCols = isMobile ? 96 : 132;
+        const targetCols = isMobile ? 128 : 172;
         const cellW = drawW / targetCols;
         const cellH = cellW * 1.22;
-        const cols = Math.max(48, Math.floor(drawW / cellW));
-        const rows = Math.max(36, Math.floor(drawH / cellH));
+        const cols = Math.max(64, Math.floor(drawW / cellW));
+        const rows = Math.max(48, Math.floor(drawH / cellH));
 
-        state.fontSize = Math.max(6.2, cellH * 1.02);
+        state.fontSize = Math.max(4.2, cellH * 1.04);
         // Scale 128px atlas cell so 84px font inside it matches state.fontSize pixel-for-pixel
         state.glyphQuadPx = state.fontSize * (ATLAS_CELL / ATLAS_FONT_PX);
 
@@ -538,9 +538,9 @@
 
         // Distribute subtle glowing "I·LOVE·YOU" across forehead, cheeks, neck & chest (skipping eye band & right-shoulder dissolve)
         const phraseMap = new Map();
-        for (let y = 3; y < rows - 5; y++) {
+        for (let y = 4; y < rows - 6; y++) {
           const ny = y / rows;
-          if (y % 8 !== 3 || (ny > 0.25 && ny < 0.40)) continue;
+          if (y % 10 !== 4 || (ny > 0.25 && ny < 0.40)) continue;
           const maxRightFrac = ny > 0.56 ? 0.66 : 0.86;
           const xStart = Math.max(2, Math.floor(cols * (0.24 + ((y * 37 + photoIdx * 19) % 40) / 100)));
           if (xStart + PHRASE_STR.length >= Math.floor(cols * maxRightFrac)) continue;
