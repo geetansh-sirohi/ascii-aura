@@ -428,14 +428,15 @@
         if (state.loadedWall) {
           const img = state.loadedWall;
           const isMob = vw < 640;
-          const cornerH = isMob ? vh * 0.44 : vh * 0.56;
+          const cornerH = isMob ? vh * 0.52 : vh * 0.62;
           const cornerW = cornerH * (img.width / (img.height * 0.46));
 
           bgCtx.save();
           bgCtx.globalCompositeOperation = "screen";
-          bgCtx.globalAlpha = 0.92;
-          bgCtx.drawImage(img, 0, 0, img.width, img.height * 0.46, vw - cornerW, 0, cornerW, cornerH);
-          bgCtx.drawImage(img, 0, img.height * 0.54, img.width, img.height * 0.46, 0, vh - cornerH, cornerW, cornerH);
+          bgCtx.globalAlpha = 0.94;
+          // Zoomed-in corner crop on gothic cybersigilism wall
+          bgCtx.drawImage(img, img.width * 0.05, img.height * 0.02, img.width * 0.95, img.height * 0.44, vw - cornerW * 0.96, -cornerH * 0.03, cornerW, cornerH);
+          bgCtx.drawImage(img, 0, img.height * 0.54, img.width * 0.95, img.height * 0.44, -cornerW * 0.04, vh - cornerH * 0.97, cornerW, cornerH);
           bgCtx.restore();
         }
 
@@ -481,8 +482,8 @@
         const sh = Math.floor(img.height * PORTRAIT_CROP.h);
 
         const cropAspect = sw / sh;
-        const maxW = vw * (isMobile ? 0.96 : 0.86);
-        const maxH = vh * (isMobile ? 0.90 : 0.94);
+        const maxW = vw * (isMobile ? 1.24 : 0.86);
+        const maxH = vh * (isMobile ? 0.74 : 0.94);
 
         let drawW = maxW;
         let drawH = drawW / cropAspect;
@@ -492,9 +493,9 @@
         }
 
         const drawX = (vw - drawW) * 0.5;
-        const drawY = (vh - drawH) * 0.48;
+        const drawY = (vh - drawH) * (isMobile ? 0.49 : 0.48);
 
-        const targetCols = isMobile ? 80 : 132;
+        const targetCols = isMobile ? 96 : 132;
         const cellW = drawW / targetCols;
         const cellH = cellW * 1.22;
         const cols = Math.max(48, Math.floor(drawW / cellW));
