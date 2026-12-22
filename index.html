@@ -902,18 +902,18 @@
         const vw = state.vw;
         const vh = state.vh;
         const isMob = vw < 640;
-        const stepX = isMob ? 6.4 : 8.8;
+        const stepX = isMob ? 6.6 : 9.0;
         const stepY = stepX * 1.24;
         const cx = vw * 0.50;
-        const cy = vh * (isMob ? 0.51 : 0.52);
+        const cy = vh * (isMob ? 0.54 : 0.56);
 
-        // Crisp Heart envelope that keeps top V-cleft & bottom tip cleanly inside viewport
-        const hrx = isMob ? vw * 0.43 : Math.min(vw * 0.34, vh * 0.39);
-        const hry = isMob ? Math.min(vh * 0.33, vw * 0.68) : hrx * 0.90;
+        // Wide natural heart shape extending far past the portrait toward screen borders & corners
+        const hrx = isMob ? vw * 0.86 : vw * 0.50;
+        const hry = hrx * (isMob ? 0.92 : 0.82);
 
-        // Portrait keep-out zone: completely clear around her head/hair/shoulders, fading in outward
-        const innerRx = isMob ? vw * 0.37 : hrx * 0.58;
-        const innerRy = isMob ? vh * 0.25 : hry * 0.62;
+        // Generous black keep-out halo so ASCII heart stays far away from portrait & never touches face/clothes
+        const innerRx = isMob ? vw * 0.48 : vw * 0.36;
+        const innerRy = isMob ? vh * 0.28 : vh * 0.48;
 
         const smoothstep = (e0, e1, v) => {
           const t = Math.max(0, Math.min(1, (v - e0) / (e1 - e0)));
@@ -935,31 +935,30 @@
             const px = (gx + 0.5) * stepX;
 
             const hx = (px - cx) / hrx;
-            const hy = -(py - cy) / hry + 0.14;
+            const hy = -(py - cy) / hry + 0.06;
             const a = hx * hx + hy * hy - 1.0;
-            // Tight f <= 0.02 preserves sharp top cleft & bottom tip of the heart
             const f = a * a * a - hx * hx * (hy * hy * hy);
             if (f > 0.02) continue;
 
             const rImg = Math.hypot((px - cx) / innerRx, (py - cy) / innerRy);
-            // Nothing right near photo (< 0.85), soft blurry emerge 0.85..1.45 -> clear outside
-            const distFromPhoto = smoothstep(0.85, 1.48, rImg);
+            // Far beyond the portrait: 0 inside keep-out halo (< 0.96), blurry fade-in 0.96..1.38, sharp outer heart
+            const distFromPhoto = smoothstep(0.96, 1.38, rImg);
             if (distFromPhoto <= 0.015) continue;
 
-            const heartOuter = smoothstep(0.02, -0.06, f);
-            const shellBias = 0.22 + 0.78 * smoothstep(-0.75, -0.03, f);
+            const heartOuter = smoothstep(0.02, -0.05, f);
+            const shellBias = 0.30 + 0.70 * smoothstep(-0.70, -0.03, f);
 
-            // Fade softly near gothic cybersigil corners so ornaments stay clean
-            const trDist = Math.hypot((vw - px) / (vw * 0.24), py / (vh * 0.24));
-            const blDist = Math.hypot(px / (vw * 0.24), (vh - py) / (vh * 0.24));
-            const cornerMask = Math.min(smoothstep(0.45, 1.05, trDist), smoothstep(0.45, 1.05, blDist));
+            // Subtle dim right under bright gothic corner sigils so neither clashes
+            const trDist = Math.hypot((vw - px) / (vw * 0.20), py / (vh * 0.20));
+            const blDist = Math.hypot(px / (vw * 0.20), (vh - py) / (vh * 0.20));
+            const cornerMask = Math.min(smoothstep(0.35, 0.95, trDist), smoothstep(0.35, 0.95, blDist));
 
-            const alpha = distFromPhoto * heartOuter * shellBias * cornerMask * 0.42;
+            const alpha = distFromPhoto * heartOuter * shellBias * cornerMask * 0.46;
             if (alpha <= 0.015) continue;
 
-            // Blurry near inner edge -> sharp & clearly visible toward outer heart boundary
-            const clarity = smoothstep(0.90, 1.55, rImg);
-            const blurLod = (1.0 - clarity) * 2.7 + 0.25;
+            // Optical blur closer to portrait -> sharp & visible further out toward edges/corners
+            const clarity = smoothstep(0.98, 1.48, rImg);
+            const blurLod = (1.0 - clarity) * 2.8 + 0.22;
 
             const h = (Math.imul(gx ^ 0x9e3779b1, 2246822519) ^ Math.imul(gy ^ 0x85ebca77, 3266489917)) >>> 0;
             const ch = heartChars[h % heartChars.length];
