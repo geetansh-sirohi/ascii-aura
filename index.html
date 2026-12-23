@@ -78,7 +78,7 @@
 
       const ATLAS_COLS = 8;
       const ATLAS_CELL = 128; // 128x128px per glyph -> 1024x1024 texture (5-8x Retina supersampled)
-      const ATLAS_FONT_PX = 84;
+      const ATLAS_FONT_PX = 86;
       const ATLAS_SIZE = ATLAS_COLS * ATLAS_CELL;
 
       const artCanvas = document.getElementById("art-canvas");
@@ -126,8 +126,102 @@
         phaseStart: performance.now(),
         waveDir: 1,
         instanceCount: 0,
-        hoverDirty: true
+        hoverDirty: true,
+        lastTingX: -9999,
+        lastTingY: -9999,
+        lastTingAt: 0,
+        cellStepPx: 6,
+        bursts: [],
+        burstCount: 0
       };
+
+      // --- Web Audio API Piano "Ting Ting Ting" Synthesizer ---
+      const PianoAudio = (() => {
+        let ctx = null;
+        let master = null;
+        let delayNode = null;
+        const NOTES = [523.25, 587.33, 659.25, 783.99, 880.00, 987.77, 1046.50, 1174.66, 1318.51, 1567.98];
+
+        function ensure() {
+          const AC = window.AudioContext || window.webkitAudioContext;
+          if (!AC) return null;
+          if (!ctx) {
+            ctx = new AC();
+            const comp = ctx.createDynamicsCompressor();
+            comp.threshold.value = -18;
+            comp.ratio.value = 4;
+
+            const lp = ctx.createBiquadFilter();
+            lp.type = "lowpass";
+            lp.frequency.value = 4800;
+
+            master = ctx.createGain();
+            master.gain.value = 0.28;
+
+            delayNode = ctx.createDelay(0.5);
+            delayNode.delayTime.value = 0.135;
+            const fb = ctx.createGain();
+            fb.gain.value = 0.22;
+            const wet = ctx.createGain();
+            wet.gain.value = 0.24;
+
+            master.connect(lp);
+            lp.connect(comp);
+            comp.connect(ctx.destination);
+
+            master.connect(delayNode);
+            delayNode.connect(fb);
+            fb.connect(delayNode);
+            delayNode.connect(wet);
+            wet.connect(comp);
+          }
+          if (ctx.state === "suspended") {
+            ctx.resume().catch(() => {});
+          }
+          return ctx;
+        }
+
+        function playNote(freq, volume = 0.26, duration = 0.56) {
+          const c = ensure();
+          if (!c || c.state !== "running") return;
+          const t0 = c.currentTime;
+
+          // Acoustic piano / celesta harmonic partials for clean "ting!" attack
+          const specs = [
+            { mult: 1, type: "triangle", gain: volume, dec: duration },
+            { mult: 2, type: "sine", gain: volume * 0.34, dec: duration * 0.55 },
+            { mult: 3, type: "sine", gain: volume * 0.14, dec: 0.085 },
+            { mult: 4, type: "sine", gain: volume * 0.07, dec: 0.042 }
+          ];
+
+          for (const sp of specs) {
+            const osc = c.createOscillator();
+            const g = c.createGain();
+            osc.type = sp.type;
+            osc.frequency.setValueAtTime(freq * sp.mult, t0);
+            g.gain.setValueAtTime(0.0001, t0);
+            g.gain.linearRampToValueAtTime(sp.gain, t0 + 0.004);
+            g.gain.exponentialRampToValueAtTime(0.0001, t0 + sp.dec);
+            osc.connect(g);
+            g.connect(master);
+            osc.start(t0);
+            osc.stop(t0 + sp.dec + 0.02);
+          }
+        }
+
+        function tingAt(nx, ny) {
+          const idx = Math.max(0, Math.min(NOTES.length - 1, Math.floor((nx * 0.72 + (1 - ny) * 0.28) * NOTES.length)));
+          playNote(NOTES[idx], 0.22, 0.52);
+        }
+
+        function heartChord(nx) {
+          const base = Math.max(0, Math.min(NOTES.length - 3, Math.floor(nx * (NOTES.length - 3))));
+          playNote(NOTES[base], 0.24, 0.75);
+          setTimeout(() => playNote(NOTES[base + 2], 0.18, 0.70), 45);
+        }
+
+        return { unlock: ensure, tingAt, heartChord };
+      })();
 
       // --- WebGL2 Shaders ---
       function compileShader(type, src) {
@@ -312,6 +406,7 @@
 
       uniform sampler2D uAtlas;
       uniform float uPassMode;
+      uniform float uCrispBoost;
 
       out vec4 fragColor;
 
@@ -336,14 +431,97 @@
           return;
         }
 
-        float glyphA = texture(uAtlas, clampedUv).a;
+        float glyphA = uCrispBoost > 0.5
+          ? texture(uAtlas, clampedUv, -0.15).a
+          : texture(uAtlas, clampedUv).a;
         if (glyphA <= 0.015) discard;
-        // Gentle subpixel crispness boost so supersampled Retina glyphs stay razor sharp
-        float crispA = clamp(glyphA * 1.12, 0.0, 1.0);
+        // Clean desktop crispness without over-thickening strokes
+        float crispA = uCrispBoost > 0.5
+          ? clamp(glyphA * 1.18, 0.0, 1.0)
+          : clamp(glyphA * 1.12, 0.0, 1.0);
         fragColor = vec4(vColor.rgb, vColor.a * crispA);
       }`;
 
       const charProg = createProgram(charVsSrc, charFsSrc);
+
+      // 3. Click-Triggered Gold ASCII Heart Burst Shader (expands outward in all directions & blurs out)
+      const burstProg = createProgram(
+        `#version 300 es
+        precision highp float;
+        layout(location = 0) in vec2 aQuad;
+        layout(location = 1) in vec2 aPos;
+        layout(location = 2) in vec4 aMeta; // x=charIdx, y=blurLod, z=quadPx, w=unused
+        layout(location = 3) in vec4 aCol;  // rgba
+
+        uniform vec2 uView;
+        uniform float uAtlasCols;
+        uniform float uBurstPass; // 0 = soft golden aura, 1 = gold ASCII letters
+
+        out vec2 vLocalQuad;
+        out vec2 vAtlasUv;
+        out vec4 vCellBounds;
+        out vec4 vColor;
+        out float vBlurLod;
+
+        void main() {
+          float passScale = uBurstPass < 0.5 ? 1.85 : 1.0;
+          float blurExpand = (1.0 + aMeta.y * 0.38) * passScale;
+          vec2 finalPx = aPos + aQuad * (aMeta.z * blurExpand);
+          vec2 ndc = (finalPx / uView) * 2.0 - 1.0;
+          ndc.y = -ndc.y;
+          gl_Position = vec4(ndc, 0.0, 1.0);
+
+          float cellSpan = 1.0 / uAtlasCols;
+          float gx = mod(aMeta.x, uAtlasCols);
+          float gy = floor(aMeta.x / uAtlasCols);
+          vec2 cellMin = vec2(gx * cellSpan, gy * cellSpan);
+          vec2 cellMax = cellMin + vec2(cellSpan);
+
+          vLocalQuad = aQuad * 2.0;
+          vAtlasUv = mix(cellMin, cellMax, aQuad + 0.5);
+          vCellBounds = vec4(cellMin + 0.003, cellMax - 0.003);
+          vColor = aCol;
+          vBlurLod = aMeta.y;
+        }`,
+        `#version 300 es
+        precision highp float;
+        in vec2 vLocalQuad;
+        in vec2 vAtlasUv;
+        in vec4 vCellBounds;
+        in vec4 vColor;
+        in float vBlurLod;
+
+        uniform sampler2D uAtlas;
+        uniform float uBurstPass;
+        out vec4 fragColor;
+
+        void main() {
+          vec2 clampedUv = clamp(vAtlasUv, vCellBounds.xy, vCellBounds.zw);
+          if (uBurstPass < 0.5) {
+            float r2 = dot(vLocalQuad, vLocalQuad);
+            if (r2 > 1.05) discard;
+            float halo = exp(-r2 * 2.5);
+            float softG = textureLod(uAtlas, clampedUv, max(1.5, vBlurLod)).a;
+            float alpha = (halo * 0.12 + softG * 0.25) * vColor.a;
+            fragColor = vec4(1.0, 0.10, 0.20, alpha);
+            return;
+          }
+
+          float a = textureLod(uAtlas, clampedUv, vBlurLod).a;
+          if (vBlurLod > 0.75) {
+            float o = 0.008 * vBlurLod;
+            a = a * 0.42 + 0.145 * (
+              textureLod(uAtlas, clamp(vAtlasUv + vec2(o, 0.0), vCellBounds.xy, vCellBounds.zw), vBlurLod).a +
+              textureLod(uAtlas, clamp(vAtlasUv - vec2(o, 0.0), vCellBounds.xy, vCellBounds.zw), vBlurLod).a +
+              textureLod(uAtlas, clamp(vAtlasUv + vec2(0.0, o), vCellBounds.xy, vCellBounds.zw), vBlurLod).a +
+              textureLod(uAtlas, clamp(vAtlasUv - vec2(0.0, o), vCellBounds.xy, vCellBounds.zw), vBlurLod).a
+            );
+          }
+          if (a <= 0.012) discard;
+          float crispA = vBlurLod < 0.55 ? clamp(pow(a, 0.68) * 1.28, 0.0, 1.0) : a;
+          fragColor = vec4(vColor.rgb, vColor.a * crispA);
+        }`
+      );
 
       // Static background quad VAO
       const bgVao = gl.createVertexArray();
@@ -383,6 +561,27 @@
       const bufParams = makeInstBuf(6, 4, gl.STATIC_DRAW);
       const bufStyle = makeInstBuf(7, 4, gl.STATIC_DRAW);
       const bufHover = makeInstBuf(8, 4, gl.DYNAMIC_DRAW);
+
+      // Click-burst Gold Heart VAO
+      const burstVao = gl.createVertexArray();
+      gl.bindVertexArray(burstVao);
+      const bQuadBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, bQuadBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+        -0.5, -0.5,  0.5, -0.5, -0.5,  0.5,
+         0.5, -0.5,  0.5,  0.5, -0.5,  0.5
+      ]), gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+      const bufBurstPos = makeInstBuf(1, 2, gl.DYNAMIC_DRAW);
+      const bufBurstMeta = makeInstBuf(2, 4, gl.DYNAMIC_DRAW);
+      const bufBurstCol = makeInstBuf(3, 4, gl.DYNAMIC_DRAW);
+
+      const MAX_BURST_PARTICLES = 2400;
+      const burstPosArr = new Float32Array(MAX_BURST_PARTICLES * 2);
+      const burstMetaArr = new Float32Array(MAX_BURST_PARTICLES * 4);
+      const burstColArr = new Float32Array(MAX_BURST_PARTICLES * 4);
 
       const bgTex = gl.createTexture();
       const atlasTex = gl.createTexture();
@@ -495,14 +694,15 @@
         const drawX = (vw - drawW) * 0.5;
         const drawY = (vh - drawH) * (isMobile ? 0.49 : 0.48);
 
-        const targetCols = isMobile ? 128 : 172;
+        const targetCols = isMobile ? 128 : 160;
         const cellW = drawW / targetCols;
         const cellH = cellW * 1.22;
         const cols = Math.max(64, Math.floor(drawW / cellW));
         const rows = Math.max(48, Math.floor(drawH / cellH));
 
-        state.fontSize = Math.max(4.2, cellH * 1.04);
-        // Scale 128px atlas cell so 84px font inside it matches state.fontSize pixel-for-pixel
+        state.cellStepPx = cellW;
+        state.fontSize = isMobile ? Math.max(4.2, cellH * 1.04) : Math.max(5.2, cellH * 1.06);
+        // Scale 128px atlas cell so font inside matches crisp target size
         state.glyphQuadPx = state.fontSize * (ATLAS_CELL / ATLAS_FONT_PX);
 
         sampleCanvas.width = cols;
@@ -608,6 +808,13 @@
               cb = Math.min(255, cb + lift);
             }
 
+            // Laptop view: clean gamma 0.90 lifts midtones gently without graying darks or clipping skin
+            if (!isMobile) {
+              cr = Math.min(255, Math.round(Math.pow(cr / 255, 0.90) * 255));
+              cg = Math.min(255, Math.round(Math.pow(cg / 255, 0.90) * 255));
+              cb = Math.min(255, Math.round(Math.pow(cb / 255, 0.90) * 255));
+            }
+
             // Subtle natural eye separation: gently whiten real sclera corners without erasing face detail
             let scleraBoost = 0;
             const leftEyeD = Math.pow((nx - 0.456) / 0.041, 2) + Math.pow((ny - 0.358) / 0.011, 2);
@@ -676,7 +883,8 @@
             prevChar = ch;
             prevRowChars.set(x, ch);
 
-            const finalA = Math.min(1, bottomFade * shoulderBlurAlpha * (isPhrase > 0.5 ? Math.max(0.88, 0.90 + Lc * 0.10) : (0.90 + Lc * 0.10)));
+            const baseAlpha = isMobile ? (0.90 + Lc * 0.10) : (0.96 + Lc * 0.04);
+            const finalA = Math.min(1, bottomFade * shoulderBlurAlpha * (isPhrase > 0.5 ? Math.max(0.92, baseAlpha) : baseAlpha));
             const glow = isPhrase > 0.5 ? 1.0 : (Lc > 0.62 ? (Lc - 0.62) / 0.38 * 0.35 : 0.0);
 
             targets.push({
@@ -864,7 +1072,7 @@
                 const falloff = 1 - d / hoverRadius;
                 const s = falloff * falloff;
                 const invD = d > 0.5 ? 1 / d : 0;
-                const repel = s * 13.5;
+                const repel = s * 7.5;
                 targetDX = dx * invD * repel;
                 targetDY = dy * invD * repel;
                 targetSX = 1 + s * (0.24 + Math.abs(dx * invD) * 0.28);
@@ -901,9 +1109,162 @@
         }
 
         state.anyHoverActive = activeCount > 0;
+        if (mouseOn && activeCount > 0) {
+          const now = performance.now();
+          const moveDist = Math.hypot(mx - state.lastTingX, my - state.lastTingY);
+          const triggerThreshold = Math.max(12, state.cellStepPx * 2.5);
+          if ((moveDist >= triggerThreshold || state.lastTingX < -5000) && now - state.lastTingAt >= 68) {
+            state.lastTingX = mx;
+            state.lastTingY = my;
+            state.lastTingAt = now;
+            PianoAudio.tingAt(mx / Math.max(1, state.vw), my / Math.max(1, state.vh));
+          }
+        } else if (!mouseOn || activeCount === 0) {
+          state.lastTingX = -9999;
+          state.lastTingY = -9999;
+        }
         if (maxChange > 0.01 || activeCount > 0) {
           gl.bindBuffer(gl.ARRAY_BUFFER, bufHover.buf);
           gl.bufferSubData(gl.ARRAY_BUFFER, 0, hd);
+        }
+      }
+
+      // --- Click Red ASCII Heart with Crisp Heart Silhouette & Soft Blurred Sides ---
+      const SOLID_HEART_CELLS = (() => {
+        const pts = [];
+        const step = 0.086;
+        for (let hy = -1.02; hy <= 1.26; hy += step) {
+          for (let hx = -1.16; hx <= 1.16; hx += step) {
+            const a = hx * hx + hy * hy - 1.0;
+            const f = a * a * a - hx * hx * (hy * hy * hy);
+            if (f <= 0.0) {
+              // Strictly inside exact heart curve (preserves V-cleft & tip); feather ONLY the outer rim (-0.36..0.0)
+              const edgeT = Math.max(0, Math.min(1, (f + 0.36) / 0.36));
+              pts.push({
+                hx,
+                hy: -hy,
+                edgeT
+              });
+            }
+          }
+        }
+        return pts;
+      })();
+
+      function spawnHeartBurst(cx, cy) {
+        const burstChars = ["I", "·", "L", "O", "V", "E", "Y", "U", "@", "#", "$", "%", "&", "*", "+"];
+        const word = "I·LOVE·YOU";
+        const particles = [];
+
+        for (let i = 0; i < SOLID_HEART_CELLS.length; i++) {
+          const cell = SOLID_HEART_CELLS[i];
+          const e = cell.edgeT;
+          const ch = (e < 0.65 && i % 5 === 0)
+            ? word[i % word.length]
+            : burstChars[(i * 7 + Math.floor(Math.random() * 5)) % burstChars.length];
+
+          const ang = Math.atan2(cell.hy, cell.hx) + (Math.random() - 0.5) * 0.25;
+          const spreadMag = e * (14 + Math.random() * 26);
+
+          const rTone = Math.random();
+          particles.push({
+            hx: cell.hx + (Math.random() - 0.5) * 0.014,
+            hy: cell.hy + (Math.random() - 0.5) * 0.014,
+            dirX: Math.cos(ang),
+            dirY: Math.sin(ang),
+            spreadMag,
+            edgeT: e,
+            // Inner core stays crisp; outer rim starts softly blurred
+            baseBlur: e * e * 2.4,
+            phase: Math.random() * Math.PI * 2,
+            swirlAmp: 1.5 + e * 3.5,
+            chIdx: CHAR_MAP.get(ch) ?? 0,
+            r: 1.0,
+            g: 0.06 + rTone * 0.13,
+            b: 0.12 + rTone * 0.15,
+            baseQuad: (state.vw < 640 ? 7.4 : 9.0) * (0.92 + Math.random() * 0.18),
+            // Higher opacity in core -> smooth feathered fade at outer sides
+            alphaScale: 1.0 - e * 0.72
+          });
+        }
+
+        state.bursts.push({
+          cx,
+          cy,
+          start: performance.now(),
+          duration: 2500,
+          particles
+        });
+        if (state.bursts.length > 4) state.bursts.shift();
+      }
+
+      function updateAndUploadBursts(now) {
+        if (state.bursts.length === 0) {
+          state.burstCount = 0;
+          return;
+        }
+        const alive = [];
+        let outIdx = 0;
+        const maxRadius = Math.min(state.vw, state.vh) * (state.vw < 640 ? 0.29 : 0.24);
+        const timeSec = now * 0.001;
+
+        for (const b of state.bursts) {
+          const t = Math.max(0, (now - b.start) / b.duration);
+          if (t >= 1.0) continue;
+          alive.push(b);
+
+          const expandEase = 1.0 - Math.pow(1.0 - t, 2.5);
+          const scale = 12 + expandEase * maxRadius;
+          const spreadT = Math.max(0, (t - 0.18) / 0.82);
+          const spreadEase = Math.pow(spreadT, 1.4);
+
+          const fadeIn = Math.min(1.0, t / 0.07);
+          const sizeGrow = 0.76 + expandEase * 0.52;
+
+          for (const p of b.particles) {
+            if (outIdx >= MAX_BURST_PARTICLES) break;
+
+            // Blurred sides fade slightly sooner; higher-opacity center lingers cleanly
+            const pEnd = 1.0 - p.edgeT * 0.34;
+            if (t >= pEnd) continue;
+            const pFadeStart = 0.30 - p.edgeT * 0.14;
+            const pFadeT = Math.max(0, (t - pFadeStart) / Math.max(0.18, pEnd - pFadeStart));
+            const pAlpha = fadeIn * Math.pow(1.0 - pFadeT, 2.1) * 0.86 * p.alphaScale;
+            if (pAlpha <= 0.004) continue;
+
+            const driftDist = p.spreadMag * spreadEase;
+            const flutterX = Math.sin(timeSec * 4.2 + p.phase) * p.swirlAmp * spreadT;
+            const flutterY = Math.cos(timeSec * 3.6 + p.phase * 1.3) * p.swirlAmp * spreadT;
+
+            const px = b.cx + p.hx * scale + p.dirX * driftDist + flutterX;
+            const py = b.cy + p.hy * scale + p.dirY * driftDist + flutterY;
+            const pBlur = p.baseBlur + Math.pow(pFadeT, 1.7) * 3.0;
+
+            const i2 = outIdx * 2;
+            const i4 = outIdx * 4;
+            burstPosArr[i2] = px;
+            burstPosArr[i2 + 1] = py;
+            burstMetaArr[i4] = p.chIdx;
+            burstMetaArr[i4 + 1] = pBlur;
+            burstMetaArr[i4 + 2] = p.baseQuad * sizeGrow;
+            burstMetaArr[i4 + 3] = 0;
+            burstColArr[i4] = p.r;
+            burstColArr[i4 + 1] = p.g;
+            burstColArr[i4 + 2] = p.b;
+            burstColArr[i4 + 3] = pAlpha;
+            outIdx++;
+          }
+        }
+        state.bursts = alive;
+        state.burstCount = outIdx;
+
+        if (outIdx > 0) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, bufBurstPos.buf);
+          gl.bufferData(gl.ARRAY_BUFFER, burstPosArr.subarray(0, outIdx * 2), gl.DYNAMIC_DRAW);
+          gl.bindBuffer(gl.ARRAY_BUFFER, bufBurstMeta.buf);
+          gl.bufferData(gl.ARRAY_BUFFER, burstMetaArr.subarray(0, outIdx * 4), gl.DYNAMIC_DRAW);
+          gl.bindBuffer(gl.ARRAY_BUFFER, bufBurstCol.buf);
+          gl.bufferData(gl.ARRAY_BUFFER, burstColArr.subarray(0, outIdx * 4), gl.DYNAMIC_DRAW);
         }
       }
 
@@ -922,8 +1283,15 @@
         uAtlasCols: gl.getUniformLocation(charProg, "uAtlasCols"),
         uGlyphQuadPx: gl.getUniformLocation(charProg, "uGlyphQuadPx"),
         uPassMode: gl.getUniformLocation(charProg, "uPassMode"),
+        uCrispBoost: gl.getUniformLocation(charProg, "uCrispBoost"),
         uIsHold: gl.getUniformLocation(charProg, "uIsHold"),
         uPulseTime: gl.getUniformLocation(charProg, "uPulseTime")
+      };
+      const burstU = {
+        uAtlas: gl.getUniformLocation(burstProg, "uAtlas"),
+        uView: gl.getUniformLocation(burstProg, "uView"),
+        uAtlasCols: gl.getUniformLocation(burstProg, "uAtlasCols"),
+        uBurstPass: gl.getUniformLocation(burstProg, "uBurstPass")
       };
 
       function render(now) {
@@ -975,6 +1343,7 @@
         gl.uniform1f(charU.uScrambleLen, SCRAMBLE_POOL.length);
         gl.uniform1f(charU.uAtlasCols, ATLAS_COLS);
         gl.uniform1f(charU.uGlyphQuadPx, state.glyphQuadPx);
+        gl.uniform1f(charU.uCrispBoost, state.vw >= 640 ? 1.0 : 0.0);
         gl.uniform1f(charU.uIsHold, isHold ? 1.0 : 0.0);
         gl.uniform1f(charU.uPulseTime, now * 0.001);
 
@@ -987,6 +1356,28 @@
         gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         gl.uniform1f(charU.uPassMode, 1.0);
         gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, state.instanceCount);
+
+        // Pass 3: Click-triggered expanding & blurring Champagne-Gold ASCII Heart
+        updateAndUploadBursts(now);
+        if (state.burstCount > 0) {
+          gl.useProgram(burstProg);
+          gl.bindVertexArray(burstVao);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, atlasTex);
+          gl.uniform1i(burstU.uAtlas, 0);
+          gl.uniform2f(burstU.uView, state.vw, state.vh);
+          gl.uniform1f(burstU.uAtlasCols, ATLAS_COLS);
+
+          // 3a: Soft golden additive aura
+          gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+          gl.uniform1f(burstU.uBurstPass, 0.0);
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, state.burstCount);
+
+          // 3b: Crisp metallic Gold ASCII letters that progressively blur & fade out
+          gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+          gl.uniform1f(burstU.uBurstPass, 1.0);
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, state.burstCount);
+        }
       }
 
       window.addEventListener("resize", resize);
@@ -995,10 +1386,23 @@
         state.mouseX = e.clientX;
         state.mouseY = e.clientY;
         state.mouseActive = true;
+        PianoAudio.unlock();
       });
+
+      artCanvas.addEventListener("pointerdown", (e) => {
+        PianoAudio.unlock();
+        PianoAudio.heartChord(e.clientX / Math.max(1, state.vw));
+        spawnHeartBurst(e.clientX, e.clientY);
+      });
+
+      window.addEventListener("keydown", () => {
+        PianoAudio.unlock();
+      }, { once: true });
 
       artCanvas.addEventListener("pointerleave", () => {
         state.mouseActive = false;
+        state.lastTingX = -9999;
+        state.lastTingY = -9999;
       });
 
       artCanvas.addEventListener("pointerup", (e) => {
